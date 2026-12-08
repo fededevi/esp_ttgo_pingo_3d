@@ -33,9 +33,10 @@ The serial log (115200 baud) shows the frame rate and the render and display tim
 
 | Scene | fps | Render | Display |
 |---|---|---|---|
-| Viking room | 19 | 52 ms | 14 ms |
+| Viking room | 34 | 30 ms | 14 ms |
 | pingo logo | 60 | 17 ms | 14 ms |
 
-For the viking room, the geometry uses most of the render time. A 128 x 128 texture (`-DPINGO_VIKING_TEXTURE_SIZE=128`) saves only 2 ms.
+The viking room was 19 fps (52 ms) before the pingo renderer optimization in pingo commit `b31ae1d`.
+The logo was measured before that optimization.
 `components/pingo/CMakeLists.txt` gives the measured effect of each compiler option.
 To update pingo, change `GIT_TAG` in that file, then run `idf.py fullclean build`.

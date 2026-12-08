@@ -73,7 +73,7 @@ static void render_task(void *arg)
     texture_init(&logo_tex, (Vec2i){1, 1}, &logo_texel);
     material_init(&logo_mat, &logo_tex);
 
-    /* The near plane must be 1 or more: with pingo c5d9a06, a smaller value
+    /* The near plane must be 1 or more: with pingo c5d9a06 and later, a smaller value
      * moves all depths out of [-1, 1] and the renderer draws no pixel. */
     static Scene scenes[2];
     scenes[0].name = "viking";

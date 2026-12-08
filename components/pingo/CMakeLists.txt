@@ -15,8 +15,8 @@ include(FetchContent)
 # To update pingo, change the hash and run "idf.py fullclean build".
 FetchContent_Declare(pingo
     GIT_REPOSITORY https://github.com/fededevi/pingo.git
-    # Branch rgb565: RGB565 pixels and selectable formats.
-    GIT_TAG        c5d9a06792e1a760b9c9106554e1561d4009f6b2
+    # Branch rgb565: RGB565 pixels, selectable formats, 1/w depth.
+    GIT_TAG        94d61c8c557811ca58de4ea68f50bf7c9e3bc470
     GIT_SHALLOW    FALSE
     # Download only. pingo's own CMakeLists.txt builds shared libraries,
     # tests and desktop examples, which do not apply to the ESP32.

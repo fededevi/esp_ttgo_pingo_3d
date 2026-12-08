@@ -1,0 +1,14 @@
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_FREERTOS_HZ=1000
+# Core 1 renders all the time and its idle task does not run. That is intended.
+# CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1 is not set
+
+# Performance
+# Flash in quad I/O mode at 80 MHz: code and constant data (meshes) load
+# faster through the flash cache.
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# No assert() checks in the release build.
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE=y

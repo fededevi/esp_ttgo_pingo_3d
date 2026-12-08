@@ -1,168 +1,155 @@
+/*
+ * 3D demo for the TTGO T-Display with the pingo software renderer.
+ *
+ * The work is in a pipeline on the two cores of the ESP32:
+ *   core 1: render task, draws frame N into one frame buffer.
+ *   core 0: display task, sends frame N-1 from the other buffer to the LCD.
+ * Two semaphores for each buffer ("free" and "ready") pass the buffers
+ * between the tasks, so no task writes a buffer that the other task uses.
+ */
 #include <stdio.h>
-#include "math.h"
+#include <string.h>
 
-#include <sys/time.h>
-
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "driver/gpio.h"
-#include "sdkconfig.h"
-#include "esp_system.h"
-#include "esp_spi_flash.h"
+#include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
-//PINGO
-#include "pingo/math/vec2.h"
-#include "pingo/render/mesh.h"
-#include "pingo/example/teapot.h"
-#include "pingo/example/cube.h"
-#include "pingo/example/pingo_mesh.h"
-#include "pingo/render/renderer.h"
-#include "pingo/render/texture.h"
-#include "pingo/render/sprite.h"
-#include "pingo/render/scene.h"
-#include "pingo/render/object.h"
-#include "pingo/math/mat3.h"
+#include "assets/pingo.h"
+#include "math/mat4.h"
+#include "render/entity.h"
+#include "render/material.h"
+#include "render/texture.h"
+#include "render/object.h"
+#include "render/renderer.h"
 
-#include "backend/ttgobackend.h"
+#include "display.h"
+#include "ttgobackend.h"
 
-#define GPIO_BTN_L    0
-#define GPIO_BTN_R    35
+#define GPIO_BTN_L 0  /* push to stop the rotation */
+#define GPIO_BTN_R 35 /* push to change the color */
+
+/* Colors of the logo. The pingo mesh has no texture coordinates, so the
+ * renderer reads texel (0, 0) of the material: a 1 x 1 texture gives the
+ * logo one solid color, which the light then shades. */
+static const uint8_t colors[][3] = {
+    {255, 140, 0}, {0, 200, 255}, {255, 40, 120}, {120, 255, 60}, {255, 255, 255},
+};
+#define COLOR_COUNT (sizeof(colors) / sizeof(colors[0]))
+
+static const char *TAG = "esp3d";
+
+static TTGOBackend backend;
+static SemaphoreHandle_t buf_free[2];
+static SemaphoreHandle_t buf_ready[2];
+
+/* Render time and display time of the last frame, in microseconds. */
+static volatile int64_t render_us;
+static volatile int64_t display_us;
+
+static void render_task(void *arg)
+{
+    Renderer renderer;
+    Object logo;
+    Entity root;
+    Pixel texel;
+    Texture texture;
+    Material material;
+
+    unsigned color = 0;
+    texel = pixelFromRGBA(colors[0][0], colors[0][1], colors[0][2], 255);
+    texture_init(&texture, (Vec2i){1, 1}, &texel);
+    material_init(&material, &texture);
+    object_init(&logo, &pingo_mesh, &material);
+    entity_init(&root, (Renderable *)&logo, mat4Identity());
+    renderer_init(&renderer, (Vec2i){DISPLAY_WIDTH, DISPLAY_HEIGHT}, &backend.backend);
+    renderer_set_root_renderable(&renderer, (Renderable *)&root);
+
+    /* The near plane must be 1 or more: with pingo 564e194, a smaller value
+     * moves all depths out of [-1, 1] and the renderer draws no pixel. */
+    renderer.camera_projection = mat4Perspective(1.0, 20.0, (float)DISPLAY_WIDTH / DISPLAY_HEIGHT, 0.12);
+    renderer.camera_view = mat4Identity();
+
+    float phi = 0;
+    int i = 0;
+    while (1) {
+        xSemaphoreTake(buf_free[i], portMAX_DELAY);
+        backend.current = i;
+
+        int64_t t0 = esp_timer_get_time();
+
+        if (gpio_get_level(GPIO_BTN_L))
+            phi += 0.03f;
+
+        /* Change the color one time each push (on the press edge). */
+        static int btn_r_last = 1;
+        int btn_r = gpio_get_level(GPIO_BTN_R);
+        if (btn_r == 0 && btn_r_last == 1) {
+            color = (color + 1) % COLOR_COUNT;
+            texel = pixelFromRGBA(colors[color][0], colors[color][1], colors[color][2], 255);
+        }
+        btn_r_last = btn_r;
+        Mat4 spin = mat4RotateY(phi);
+        Mat4 tilt = mat4RotateX(0.3f);
+        Mat4 move = mat4Translate((Vec3f){0, 0, -5.0f});
+        Mat4 m = mat4MultiplyM(&spin, &tilt);
+        root.transform = mat4MultiplyM(&m, &move);
+
+        renderer_render(&renderer);
+
+        render_us = esp_timer_get_time() - t0;
+        xSemaphoreGive(buf_ready[i]);
+        i ^= 1;
+    }
+}
+
+static void display_task(void *arg)
+{
+    int i = 0;
+    int frames = 0;
+    int64_t t_report = esp_timer_get_time();
+    while (1) {
+        xSemaphoreTake(buf_ready[i], portMAX_DELAY);
+        int64_t t0 = esp_timer_get_time();
+        display_send_frame((const uint16_t *)backend.frame[i]);
+        display_us = esp_timer_get_time() - t0;
+        xSemaphoreGive(buf_free[i]);
+        i ^= 1;
+
+        frames++;
+        int64_t now = esp_timer_get_time();
+        if (now - t_report >= 1000000) {
+            ESP_LOGI(TAG, "%.1f fps | render %lld us (core 1) | display %lld us (core 0)",
+                     frames * 1e6 / (now - t_report), render_us, display_us);
+            frames = 0;
+            t_report = now;
+        }
+    }
+}
 
 void app_main(void)
 {
-    Vec2i size = {  240, 135 };
+    gpio_config_t btn = {
+        .pin_bit_mask = (1ULL << GPIO_BTN_L) | (1ULL << GPIO_BTN_R),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE, /* GPIO 35 has no internal pull-up; the board has one */
+    };
+    ESP_ERROR_CHECK(gpio_config(&btn));
 
-    TTGOBackend mB;
-    ttgoBackendInit(&mB, size);
+    display_init();
 
-    Renderer renderer;
-    rendererInit(&renderer, size,(BackEnd*) &mB );
-    rendererSetCamera(&renderer,(Vec4i){0,0,size.x,size.y});
-    renderer.clear = false;
-
-    Scene s;
-    sceneInit(&s);
-    rendererSetScene(&renderer, &s);
-
-    Object cube1;
-    cube1.mesh = &mesh_cube;
-    //sceneAddRenderable(&s, object_as_renderable(&cube1));
-    cube1.material = 0;
-
-    Object cube2;
-    cube2.mesh = &mesh_cube;
-    //sceneAddRenderable(&s, object_as_renderable(&cube2));
-
-    Object cube3;
-    cube3.mesh = &mesh_cube;
-    //sceneAddRenderable(&s, object_as_renderable(&cube3));
-
-    Object cube4;
-    cube4.mesh = &mesh_cube;
-    //sceneAddRenderable(&s, object_as_renderable(&cube4));
-
-    //TEXTURE FOR CUBE 2
-    Texture tex;
-    texture_init(&tex, (Vec2i){8,8}, malloc(8*8*sizeof(Pixel)));
-
-    for (int i = 0; i < 8; i++)
-        for (int y = 0; y < 8; y++)
-            ((uint8_t *)tex.frameBuffer)[i * 8 + y ] = (i + y) % 2 == 0 ? 0xFF : 0x00;
-
-    Material m;
-    m.texture = &tex;
-    cube1.material = &m;
-    cube2.material = &m;
-    cube3.material = &m;
-    cube4.material = &m;
-
-    Object tea;
-    tea.mesh = &pingo_mesh;
-    sceneAddRenderable(&s, object_as_renderable(&tea));
-    tea.material = 0;
-
-    float phi = 0;
-    float phi2 = 0;
-    Mat4 t;
-
-    uint32_t frame = 0;
-    uint32_t time0 = esp_timer_get_time();
-
-    uint32_t frameRenderTotal = 0;
-    while (1) {
-        time0 = (uint32_t)esp_timer_get_time();
-
-        // PROJECTION MATRIX - Defines the type of projection used
-        renderer.camera_projection = mat4Perspective( 1, 16.0,(float)size.x / (float)size.y, 40.0);
-
-        //VIEW MATRIX - Defines position and orientation of the "camera"
-        Mat4 v = mat4Translate((Vec3f) { 0,0,-9});
-        Mat4 rotateDown = mat4RotateX(0.30); //Rotate around origin/orbit
-        renderer.camera_view = mat4MultiplyM(&rotateDown, &v );
-
-        //CUBE 1 TRANSFORM - Defines position and orientation of the object
-        cube1.transform =  mat4RotateY(phi2);
-        t = mat4Scale((Vec3f){1,1,1});
-        cube1.transform = mat4MultiplyM(&cube1.transform, &t );
-        t = mat4Translate((Vec3f){-3,0.0,0});
-        cube1.transform = mat4MultiplyM(&cube1.transform, &t );
-
-        //CUBE 2 TRANSFORM - Defines position and orientation of the object
-        cube2.transform =  mat4Translate((Vec3f){3,0.0,0});
-        t = mat4Scale((Vec3f){1,1,1});
-        cube2.transform = mat4MultiplyM(&cube2.transform, &t );
-
-        //CUBE 2 TRANSFORM - Defines position and orientation of the object
-        cube3.transform =  mat4Translate((Vec3f){0,0,-3});
-        t = mat4Scale((Vec3f){1,1,1});
-        cube3.transform = mat4MultiplyM(&cube3.transform, &t );
-
-        //CUBE 2 TRANSFORM - Defines position and orientation of the object
-        cube4.transform =  mat4Translate((Vec3f){0,0,3});
-        t = mat4Scale((Vec3f){1,1,1});
-        cube4.transform = mat4MultiplyM(&cube4.transform, &t );
-
-        //TEA TRANSFORM - Defines position and orientation of the object
-        tea.transform = mat4RotateZ(3.142128);
-        t =mat4RotateY(phi2);
-        tea.transform = mat4MultiplyM(&tea.transform, &t );
-        t = mat4Scale((Vec3f){0.02,0.02,0.02});
-        tea.transform = mat4MultiplyM(&tea.transform, &t );
-        t = mat4Translate((Vec3f){0.16,0.5,0});
-        tea.transform = mat4MultiplyM(&tea.transform, &t );
-        t = mat4RotateZ(3.1421);
-        tea.transform = mat4MultiplyM(&tea.transform, &t );
-        t = mat4RotateY(3.14217/4);
-        tea.transform = mat4MultiplyM(&tea.transform, &t );
-
-        // Rotate the whole scene a little...
-        phi += 0.00 - (float)gpio_get_level(0) * 0.02;
-
-        s.transform = mat4RotateY(phi);
-
-        // Render the scene
-        printf("F:%d | ", frame++);
-        printf ( "PreRender %dus | ", (uint32_t)esp_timer_get_time()-time0 );
-
-        time0 = esp_timer_get_time();
-
-        rendererRender(&renderer);
-
-        uint32_t FrameMs = esp_timer_get_time()-time0;
-        frameRenderTotal += FrameMs;
-
-        printf ( "Render %dms | ", FrameMs / 1000 );
-
-        //time0 = esp_timer_get_time();
-
-        //mB.backend.afterRender(&renderer, &mB);
-
-        //uint32_t afterms = esp_timer_get_time()-time0;
-        //frameRenderTotal += afterms;
-
-        //printf ("AfterRender %dms |", afterms/1000 );
-        printf ("Average %dms  ", (frameRenderTotal / frame) / 1000 );
-        printf ("\n");
+    if (ttgo_backend_init(&backend, DISPLAY_WIDTH, DISPLAY_HEIGHT) != 0) {
+        ESP_LOGE(TAG, "not enough RAM for the frame buffers");
+        return;
     }
+    for (int i = 0; i < 2; i++) {
+        buf_free[i] = xSemaphoreCreateBinary();
+        buf_ready[i] = xSemaphoreCreateBinary();
+        xSemaphoreGive(buf_free[i]); /* both buffers start free */
+    }
+
+    xTaskCreatePinnedToCore(display_task, "display", 4096, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(render_task, "render", 8192, NULL, 5, NULL, 1);
 }

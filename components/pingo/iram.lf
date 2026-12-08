@@ -1,0 +1,5 @@
+# Places the pingo renderer and math code in IRAM (option PINGO_IN_IRAM).
+[mapping:pingo]
+archive: libpingo.a
+entries:
+    * (noflash_text)

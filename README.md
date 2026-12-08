@@ -11,7 +11,12 @@ The 3D renderer is pingo (pure C): https://github.com/fededevi/pingo
   - At the same time, core 0 sends the other frame buffer to the ST7789 LCD with SPI DMA.
 - The LCD driver is the ESP-IDF `esp_lcd` ST7789 driver.
 
-Left button (GPIO 0): push to stop the rotation. Right button (GPIO 35): push to change the color.
+There are two scenes:
+
+- The viking room from the pingo examples (3828 triangles). At build time, `components/pingo/gen_texture.py` converts its 1024 x 1024 RGBA texture to a 256 x 256 RGB565 array in flash.
+- The pingo logo in orange.
+
+Left button (GPIO 0): push to stop the rotation. Right button (GPIO 35): push to change the scene.
 
 ## Build and flash
 
@@ -26,6 +31,11 @@ The serial log (115200 baud) shows the frame rate and the render and display tim
 
 ## Performance
 
-The board renders the pingo logo at approximately 60 fps (render 17 ms, display 14 ms).
+| Scene | fps | Render | Display |
+|---|---|---|---|
+| Viking room | 19 | 52 ms | 14 ms |
+| pingo logo | 60 | 17 ms | 14 ms |
+
+For the viking room, the geometry uses most of the render time. A 128 x 128 texture (`-DPINGO_VIKING_TEXTURE_SIZE=128`) saves only 2 ms.
 `components/pingo/CMakeLists.txt` gives the measured effect of each compiler option.
 To update pingo, change `GIT_TAG` in that file, then run `idf.py fullclean build`.

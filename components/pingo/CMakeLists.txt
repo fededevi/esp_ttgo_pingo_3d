@@ -26,11 +26,29 @@ FetchContent_MakeAvailable(pingo)
 
 file(GLOB pingo_math_src   ${pingo_SOURCE_DIR}/math/*.c)
 file(GLOB pingo_render_src ${pingo_SOURCE_DIR}/render/*.c)
-# Only the small meshes. viking.c is 225 KB and needs a 4 MB texture.
 set(pingo_asset_src
     ${pingo_SOURCE_DIR}/assets/cube.c
     ${pingo_SOURCE_DIR}/assets/pingo.c
-    ${pingo_SOURCE_DIR}/assets/teapot.c)
+    ${pingo_SOURCE_DIR}/assets/teapot.c
+    ${pingo_SOURCE_DIR}/assets/viking.c)
+
+# The viking texture is 1024 x 1024 RGBA (4 MB), larger than the app partition.
+# At build time, gen_texture.py scales it down and converts it to a const
+# array of RGB565 pixels in LCD byte order, which stays in flash.
+# 256 x 256 = 128 KB.
+set(PINGO_VIKING_TEXTURE_SIZE 256 CACHE STRING "Size of the viking texture (1024 divided by a power of 2)")
+idf_build_get_property(python PYTHON)
+set(viking_tex_c ${CMAKE_CURRENT_BINARY_DIR}/viking_texture.c)
+set(viking_tex_h ${CMAKE_CURRENT_BINARY_DIR}/viking_texture.h)
+add_custom_command(
+    OUTPUT ${viking_tex_c} ${viking_tex_h}
+    COMMAND ${python} ${CMAKE_CURRENT_LIST_DIR}/gen_texture.py
+            ${pingo_SOURCE_DIR}/assets/viking.rgba 1024 ${PINGO_VIKING_TEXTURE_SIZE}
+            viking_texture ${viking_tex_c} ${viking_tex_h} --big-endian
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/gen_texture.py ${pingo_SOURCE_DIR}/assets/viking.rgba
+    COMMENT "Converting the viking texture to ${PINGO_VIKING_TEXTURE_SIZE} x ${PINGO_VIKING_TEXTURE_SIZE} RGB565"
+    VERBATIM)
+list(APPEND pingo_asset_src ${viking_tex_c})
 
 # Put the renderer code in IRAM, so that it does not run from the flash cache.
 # Off: it gave no measurable gain (the render loop stays in the cache).
@@ -44,7 +62,8 @@ idf_component_register(
     LDFRAGMENTS ${pingo_ldfragments}
     SRCS ${pingo_math_src} ${pingo_render_src} ${pingo_asset_src}
     # Sources include each other both as "pixel.h" and as "render/pixel.h".
-    INCLUDE_DIRS ${pingo_SOURCE_DIR} ${pingo_SOURCE_DIR}/render ${pingo_SOURCE_DIR}/math)
+    INCLUDE_DIRS ${pingo_SOURCE_DIR} ${pingo_SOURCE_DIR}/render ${pingo_SOURCE_DIR}/math
+                 ${CMAKE_CURRENT_BINARY_DIR})
 
 # RGB565 in LCD byte order, so a frame goes to the LCD with DMA and no
 # conversion, and a 16-bit depth buffer. Two frames and the depth buffer use
@@ -78,4 +97,6 @@ target_compile_options(${COMPONENT_LIB} PRIVATE ${PINGO_OPT_FLAGS} -Wno-error)
 option(PINGO_UNITY "Compile pingo as one translation unit" ON)
 if(PINGO_UNITY)
     set_target_properties(${COMPONENT_LIB} PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
+    # The assets are only data, and their static array names can be the same.
+    set_source_files_properties(${pingo_asset_src} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
